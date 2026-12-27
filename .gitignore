@@ -1,0 +1,43 @@
+# 编译与打包产物
+build/
+dist/
+src/twitch_pipl.bin
+*.aex
+*.obj
+*.res
+*.pdb
+*.lib
+*.exp
+*.dll
+*.exe
+
+# 本地逆向参考 / 密钥 / 原版二进制（严禁入库）
+orig/
+*.i64
+*.idb
+*.key
+
+# 本地工具链路径覆盖（不入库）
+build.local.bat
+
+# 本地归档与演示视频
+1/
+*.rar
+*.zip
+*.7z
+*.mp4
+*.mov
+*.mkv
+
+# IDE 与系统临时文件
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.log
+__pycache__/
+*.pyc
+Thumbs.db
+Desktop.ini
+.DS_Store
