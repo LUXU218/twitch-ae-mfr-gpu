@@ -1,10 +1,12 @@
 #pragma once
 // Video Copilot Twitch 完整参数定义与原版 disk_id 映射（无缝兼容历史 .aep 工程）
 
+#ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#endif
 
 #include "ae_abi.h"
 #include <algorithm>
@@ -366,10 +368,11 @@ inline TwitchParams MakeDefaultTwitchParams() {
 }
 
 // ============================================================================
-// AE 参数注册辅助函数（全部写入精确 PF_ParamDef 结构，中文文本自动转系统 CP_ACP/GBK）
+// AE 参数注册辅助函数（Windows 自动转系统 CP_ACP/GBK，macOS 直接输出 UTF-8）
 // ============================================================================
 namespace ae_param_util {
 
+#ifdef _WIN32
 inline std::string WideToAnsi(const wchar_t* w) {
     if (!w || !w[0]) return std::string();
     int n = WideCharToMultiByte(CP_ACP, 0, w, -1, nullptr, 0, nullptr, nullptr);
@@ -378,6 +381,31 @@ inline std::string WideToAnsi(const wchar_t* w) {
     WideCharToMultiByte(CP_ACP, 0, w, -1, &out[0], n, nullptr, nullptr);
     return out;
 }
+#else
+inline std::string WideToAnsi(const wchar_t* w) {
+    if (!w || !w[0]) return std::string();
+    std::string out;
+    for (const wchar_t* p = w; *p != 0; ++p) {
+        uint32_t cp = static_cast<uint32_t>(*p);
+        if (cp < 0x80u) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800u) {
+            out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp < 0x10000u) {
+            out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0x10FFFFu) {
+            out.push_back(static_cast<char>(0xF0u | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 12) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+            out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+    return out;
+}
+#endif
 
 // 持久化 ANSI 字符串池（供 PF_PopupDef.nameptr 长期指向，绝不悬空）
 inline const char* WideToPersistentAnsi(const wchar_t* w) {

@@ -3,7 +3,12 @@
 *.cmd text eol=crlf
 *.rc text eol=crlf
 *.cpp text eol=lf
+*.mm text eol=lf
 *.h text eol=lf
 *.py text eol=lf
+*.sh text eol=lf
+*.plist text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
 *.md text eol=lf
 LICENSE text eol=lf

@@ -18,15 +18,31 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <malloc.h>
+#elif defined(__APPLE__)
+#include <cstdlib>
+#include <mach/mach.h>
+#include <sys/sysctl.h>
+#else
+#include <cstdlib>
 #endif
+
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+#define TWITCH_SIMD_AVX2 1
+#include <immintrin.h>
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#define TWITCH_SIMD_NEON 1
+#include <arm_neon.h>
+#else
+#define TWITCH_SIMD_SCALAR 1
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
-#include <immintrin.h>
-#include <malloc.h>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -181,6 +197,69 @@ private:
     std::atomic<int32_t> active_renders_{0};
 };
 
+inline void* AlignedAlloc64(size_t bytes) {
+    if (bytes == 0) return nullptr;
+#ifdef _WIN32
+    return _aligned_malloc(bytes, 64);
+#else
+    void* p = nullptr;
+    if (posix_memalign(&p, 64, bytes) != 0) return nullptr;
+    return p;
+#endif
+}
+
+inline void AlignedFree64(void* p) {
+    if (!p) return;
+#ifdef _WIN32
+    _aligned_free(p);
+#else
+    std::free(p);
+#endif
+}
+
+inline size_t QueryTotalPhysBytesOS() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0) {
+        return static_cast<size_t>(st.ullTotalPhys);
+    }
+#elif defined(__APPLE__)
+    uint64_t mem_bytes = 0;
+    size_t len = sizeof(mem_bytes);
+    if (sysctlbyname("hw.memsize", &mem_bytes, &len, nullptr, 0) == 0 && mem_bytes > 0) {
+        return static_cast<size_t>(mem_bytes);
+    }
+#endif
+    return 16ull << 30;
+}
+
+inline size_t QueryAvailPhysBytesOS() {
+#ifdef _WIN32
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) {
+        return static_cast<size_t>(st.ullAvailPhys);
+    }
+#elif defined(__APPLE__)
+    mach_port_t host = mach_host_self();
+    vm_size_t page_size = 4096;
+    host_page_size(host, &page_size);
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    kern_return_t kr = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vm), &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (kr == KERN_SUCCESS) {
+        uint64_t avail_pages = static_cast<uint64_t>(vm.free_count)
+                             + static_cast<uint64_t>(vm.inactive_count)
+                             + static_cast<uint64_t>(vm.speculative_count)
+                             + static_cast<uint64_t>(vm.purgeable_count);
+        return static_cast<size_t>(avail_pages * static_cast<uint64_t>(page_size));
+    }
+#endif
+    return 4ull << 30;
+}
+
 // 无初始化 64B 对齐缓冲（消除 std::vector(n) 对数十 MB 内存无意义的 memset 零初始化与缺页开销）
 template <typename T>
 class RawBuf {
@@ -194,7 +273,7 @@ public:
         if (count > cap_) {
             Release();
             size_t bytes = count * sizeof(T);
-            ptr_ = static_cast<T*>(_aligned_malloc(bytes, 64));
+            ptr_ = static_cast<T*>(AlignedAlloc64(bytes));
             cap_ = ptr_ ? count : 0;
         }
         size_ = count;
@@ -203,7 +282,7 @@ public:
 
     void Release() {
         if (ptr_) {
-            _aligned_free(ptr_);
+            AlignedFree64(ptr_);
             ptr_ = nullptr;
         }
         cap_ = 0;
@@ -311,14 +390,7 @@ public:
 
 private:
     GlobalCpuScratchManager() {
-        size_t total_phys = 16ull << 30;
-#ifdef _WIN32
-        MEMORYSTATUSEX st{};
-        st.dwLength = sizeof(st);
-        if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0) {
-            total_phys = static_cast<size_t>(st.ullTotalPhys);
-        }
-#endif
+        const size_t total_phys = QueryTotalPhysBytesOS();
         size_t cap = (total_phys * 4ull) / 100ull; // 约总物理内存 4%（兼顾热页复用与低常驻）
         if (cap < (256ull << 20)) cap = (256ull << 20);
         if (cap > (640ull << 20)) cap = (640ull << 20);
@@ -379,14 +451,7 @@ public:
 
 private:
     CpuMemoryBudgetGate() {
-        size_t total_phys = 16ull << 30;
-#ifdef _WIN32
-        MEMORYSTATUSEX st{};
-        st.dwLength = sizeof(st);
-        if (GlobalMemoryStatusEx(&st) && st.ullTotalPhys > 0) {
-            total_phys = static_cast<size_t>(st.ullTotalPhys);
-        }
-#endif
+        const size_t total_phys = QueryTotalPhysBytesOS();
         if (total_phys >= (48ull << 30)) {
             max_large_heavy_ = 8; max_medium_heavy_ = 12;
         } else if (total_phys >= (24ull << 30)) {
@@ -397,12 +462,7 @@ private:
     }
 
     static size_t QueryAvailPhysBytes() {
-        MEMORYSTATUSEX st{};
-        st.dwLength = sizeof(st);
-        if (GlobalMemoryStatusEx(&st)) {
-            return static_cast<size_t>(st.ullAvailPhys);
-        }
-        return 4ull << 30;
+        return QueryAvailPhysBytesOS();
     }
 
     void Release(size_t bytes) {
@@ -483,15 +543,108 @@ struct GammaLut {
 };
 
 // ============================================================================
-// 基础数学与原版精确采样函数（SSE / AVX2 加速）
+// 基础数学与跨架构零开销 SIMD 抽象（x86 AVX2+FMA / ARM64 NEON / 标量回退）
 // ============================================================================
 inline float Clamp01(float v) {
     return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
 }
 
-inline __m128 Clamp01Vec(__m128 v) {
-    return _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+#if defined(TWITCH_SIMD_AVX2)
+using Vec4f = __m128;
+using Vec4d = __m256d;
+
+inline Vec4f Vec4fZero() { return _mm_setzero_ps(); }
+inline Vec4f Vec4fSet1(float v) { return _mm_set1_ps(v); }
+inline Vec4f Vec4fSet(float r, float g, float b, float a) { return _mm_set_ps(a, b, g, r); }
+inline Vec4f Vec4fLoad(const float* p) { return _mm_load_ps(p); }
+inline void  Vec4fStore(float* p, Vec4f v) { _mm_store_ps(p, v); }
+inline Vec4f Vec4fAdd(Vec4f a, Vec4f b) { return _mm_add_ps(a, b); }
+inline Vec4f Vec4fMul(Vec4f a, Vec4f b) { return _mm_mul_ps(a, b); }
+inline Vec4f Vec4fFmadd(Vec4f a, Vec4f b, Vec4f c) { return _mm_fmadd_ps(a, b, c); }
+inline Vec4f Clamp01Vec(Vec4f v) { return _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1.0f)); }
+
+inline Vec4d Vec4dZero() { return _mm256_setzero_pd(); }
+inline Vec4d Vec4dSet1(double v) { return _mm256_set1_pd(v); }
+inline Vec4d Vec4dLoad(const double* p) { return _mm256_load_pd(p); }
+inline void  Vec4dStore(double* p, Vec4d v) { _mm256_store_pd(p, v); }
+inline Vec4d Vec4dFromFloat(Vec4f v) { return _mm256_cvtps_pd(v); }
+inline Vec4f Vec4dToFloat(Vec4d v) { return _mm256_cvtpd_ps(v); }
+inline Vec4d Vec4dAdd(Vec4d a, Vec4d b) { return _mm256_add_pd(a, b); }
+inline Vec4d Vec4dSub(Vec4d a, Vec4d b) { return _mm256_sub_pd(a, b); }
+inline Vec4d Vec4dMul(Vec4d a, Vec4d b) { return _mm256_mul_pd(a, b); }
+inline Vec4d Vec4dFmadd(Vec4d a, Vec4d b, Vec4d c) { return _mm256_fmadd_pd(a, b, c); }
+inline Vec4d Vec4dFnmadd(Vec4d a, Vec4d b, Vec4d c) { return _mm256_fnmadd_pd(a, b, c); }
+
+#elif defined(TWITCH_SIMD_NEON)
+using Vec4f = float32x4_t;
+struct Vec4d {
+    float64x2_t lo;
+    float64x2_t hi;
+};
+
+inline Vec4f Vec4fZero() { return vdupq_n_f32(0.0f); }
+inline Vec4f Vec4fSet1(float v) { return vdupq_n_f32(v); }
+inline Vec4f Vec4fSet(float r, float g, float b, float a) {
+    alignas(16) const float arr[4] = { r, g, b, a };
+    return vld1q_f32(arr);
 }
+inline Vec4f Vec4fLoad(const float* p) { return vld1q_f32(p); }
+inline void  Vec4fStore(float* p, Vec4f v) { vst1q_f32(p, v); }
+inline Vec4f Vec4fAdd(Vec4f a, Vec4f b) { return vaddq_f32(a, b); }
+inline Vec4f Vec4fMul(Vec4f a, Vec4f b) { return vmulq_f32(a, b); }
+inline Vec4f Vec4fFmadd(Vec4f a, Vec4f b, Vec4f c) { return vfmaq_f32(c, a, b); }
+inline Vec4f Clamp01Vec(Vec4f v) { return vminq_f32(vmaxq_f32(v, vdupq_n_f32(0.0f)), vdupq_n_f32(1.0f)); }
+
+inline Vec4d Vec4dZero() { return Vec4d{ vdupq_n_f64(0.0), vdupq_n_f64(0.0) }; }
+inline Vec4d Vec4dSet1(double v) { return Vec4d{ vdupq_n_f64(v), vdupq_n_f64(v) }; }
+inline Vec4d Vec4dLoad(const double* p) { return Vec4d{ vld1q_f64(p), vld1q_f64(p + 2) }; }
+inline void  Vec4dStore(double* p, Vec4d v) { vst1q_f64(p, v.lo); vst1q_f64(p + 2, v.hi); }
+inline Vec4d Vec4dFromFloat(Vec4f v) { return Vec4d{ vcvt_f64_f32(vget_low_f32(v)), vcvt_f64_f32(vget_high_f32(v)) }; }
+inline Vec4f Vec4dToFloat(Vec4d v) { return vcombine_f32(vcvt_f32_f64(v.lo), vcvt_f32_f64(v.hi)); }
+inline Vec4d Vec4dAdd(Vec4d a, Vec4d b) { return Vec4d{ vaddq_f64(a.lo, b.lo), vaddq_f64(a.hi, b.hi) }; }
+inline Vec4d Vec4dSub(Vec4d a, Vec4d b) { return Vec4d{ vsubq_f64(a.lo, b.lo), vsubq_f64(a.hi, b.hi) }; }
+inline Vec4d Vec4dMul(Vec4d a, Vec4d b) { return Vec4d{ vmulq_f64(a.lo, b.lo), vmulq_f64(a.hi, b.hi) }; }
+inline Vec4d Vec4dFmadd(Vec4d a, Vec4d b, Vec4d c) { return Vec4d{ vfmaq_f64(c.lo, a.lo, b.lo), vfmaq_f64(c.hi, a.hi, b.hi) }; }
+inline Vec4d Vec4dFnmadd(Vec4d a, Vec4d b, Vec4d c) { return Vec4d{ vfmsq_f64(c.lo, a.lo, b.lo), vfmsq_f64(c.hi, a.hi, b.hi) }; }
+
+#else
+struct alignas(16) Vec4f { float v[4]; };
+struct alignas(32) Vec4d { double v[4]; };
+
+inline Vec4f Vec4fZero() { return Vec4f{{ 0.0f, 0.0f, 0.0f, 0.0f }}; }
+inline Vec4f Vec4fSet1(float x) { return Vec4f{{ x, x, x, x }}; }
+inline Vec4f Vec4fSet(float r, float g, float b, float a) { return Vec4f{{ r, g, b, a }}; }
+inline Vec4f Vec4fLoad(const float* p) { return Vec4f{{ p[0], p[1], p[2], p[3] }}; }
+inline void  Vec4fStore(float* p, Vec4f a) { p[0] = a.v[0]; p[1] = a.v[1]; p[2] = a.v[2]; p[3] = a.v[3]; }
+inline Vec4f Vec4fAdd(Vec4f a, Vec4f b) { return Vec4f{{ a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3] }}; }
+inline Vec4f Vec4fMul(Vec4f a, Vec4f b) { return Vec4f{{ a.v[0] * b.v[0], a.v[1] * b.v[1], a.v[2] * b.v[2], a.v[3] * b.v[3] }}; }
+inline Vec4f Vec4fFmadd(Vec4f a, Vec4f b, Vec4f c) {
+    return Vec4f{{ a.v[0] * b.v[0] + c.v[0], a.v[1] * b.v[1] + c.v[1], a.v[2] * b.v[2] + c.v[2], a.v[3] * b.v[3] + c.v[3] }};
+}
+inline Vec4f Clamp01Vec(Vec4f a) {
+    return Vec4f{{ Clamp01(a.v[0]), Clamp01(a.v[1]), Clamp01(a.v[2]), Clamp01(a.v[3]) }};
+}
+
+inline Vec4d Vec4dZero() { return Vec4d{{ 0.0, 0.0, 0.0, 0.0 }}; }
+inline Vec4d Vec4dSet1(double x) { return Vec4d{{ x, x, x, x }}; }
+inline Vec4d Vec4dLoad(const double* p) { return Vec4d{{ p[0], p[1], p[2], p[3] }}; }
+inline void  Vec4dStore(double* p, Vec4d a) { p[0] = a.v[0]; p[1] = a.v[1]; p[2] = a.v[2]; p[3] = a.v[3]; }
+inline Vec4d Vec4dFromFloat(Vec4f a) {
+    return Vec4d{{ static_cast<double>(a.v[0]), static_cast<double>(a.v[1]), static_cast<double>(a.v[2]), static_cast<double>(a.v[3]) }};
+}
+inline Vec4f Vec4dToFloat(Vec4d a) {
+    return Vec4f{{ static_cast<float>(a.v[0]), static_cast<float>(a.v[1]), static_cast<float>(a.v[2]), static_cast<float>(a.v[3]) }};
+}
+inline Vec4d Vec4dAdd(Vec4d a, Vec4d b) { return Vec4d{{ a.v[0] + b.v[0], a.v[1] + b.v[1], a.v[2] + b.v[2], a.v[3] + b.v[3] }}; }
+inline Vec4d Vec4dSub(Vec4d a, Vec4d b) { return Vec4d{{ a.v[0] - b.v[0], a.v[1] - b.v[1], a.v[2] - b.v[2], a.v[3] - b.v[3] }}; }
+inline Vec4d Vec4dMul(Vec4d a, Vec4d b) { return Vec4d{{ a.v[0] * b.v[0], a.v[1] * b.v[1], a.v[2] * b.v[2], a.v[3] * b.v[3] }}; }
+inline Vec4d Vec4dFmadd(Vec4d a, Vec4d b, Vec4d c) {
+    return Vec4d{{ a.v[0] * b.v[0] + c.v[0], a.v[1] * b.v[1] + c.v[1], a.v[2] * b.v[2] + c.v[2], a.v[3] * b.v[3] + c.v[3] }};
+}
+inline Vec4d Vec4dFnmadd(Vec4d a, Vec4d b, Vec4d c) {
+    return Vec4d{{ c.v[0] - a.v[0] * b.v[0], c.v[1] - a.v[1] * b.v[1], c.v[2] - a.v[2] * b.v[2], c.v[3] - a.v[3] * b.v[3] }};
+}
+#endif
 
 // 1:1 复刻原版 GlowBlur / DirBlur 1D 镜像边界 (0x18004d6ff / 0x180038149)
 inline int32_t MirrorGlowIdx(int32_t p, int32_t n) {
@@ -596,22 +749,22 @@ inline FloatRGBA SampleDirectBilinearInterior(const FloatRGBA* img, int32_t w, d
     const FloatRGBA* r0 = img + static_cast<size_t>(y0) * w + x0;
     const FloatRGBA* r1 = r0 + w;
 
-    __m128 p00 = _mm_load_ps(&r0[0].r);
-    __m128 p10 = _mm_load_ps(&r0[1].r);
-    __m128 p01 = _mm_load_ps(&r1[0].r);
-    __m128 p11 = _mm_load_ps(&r1[1].r);
+    Vec4f p00 = Vec4fLoad(&r0[0].r);
+    Vec4f p10 = Vec4fLoad(&r0[1].r);
+    Vec4f p01 = Vec4fLoad(&r1[0].r);
+    Vec4f p11 = Vec4fLoad(&r1[1].r);
 
-    __m128 res = _mm_mul_ps(p00, _mm_set1_ps(omx * omy));
-    res = _mm_fmadd_ps(p10, _mm_set1_ps(tx * omy), res);
-    res = _mm_fmadd_ps(p01, _mm_set1_ps(omx * ty), res);
-    res = _mm_fmadd_ps(p11, _mm_set1_ps(tx * ty), res);
+    Vec4f res = Vec4fMul(p00, Vec4fSet1(omx * omy));
+    res = Vec4fFmadd(p10, Vec4fSet1(tx * omy), res);
+    res = Vec4fFmadd(p01, Vec4fSet1(omx * ty), res);
+    res = Vec4fFmadd(p11, Vec4fSet1(tx * ty), res);
 
     FloatRGBA out;
-    _mm_store_ps(&out.r, res);
+    Vec4fStore(&out.r, res);
     return out;
 }
 
-// 1:1 复刻原版 Sample32 (0x1800463D0)：SSE/FMA 向量化 4 邻域双线性插值
+// 1:1 复刻原版 Sample32 (0x1800463D0)：向量化 4 邻域双线性插值
 inline FloatRGBA SampleDirectBilinearInBounds(const FloatRGBA* img, int32_t w, int32_t h, double fx, double fy) {
     int32_t x0 = static_cast<int32_t>(fx);
     int32_t y0 = static_cast<int32_t>(fy);
@@ -626,18 +779,18 @@ inline FloatRGBA SampleDirectBilinearInBounds(const FloatRGBA* img, int32_t w, i
     const int32_t dx = (x0 < w - 1) ? 1 : 0;
     const FloatRGBA* r1 = (y0 < h - 1) ? (r0 + w) : r0;
 
-    __m128 p00 = _mm_load_ps(&r0[0].r);
-    __m128 p10 = _mm_load_ps(&r0[dx].r);
-    __m128 p01 = _mm_load_ps(&r1[0].r);
-    __m128 p11 = _mm_load_ps(&r1[dx].r);
+    Vec4f p00 = Vec4fLoad(&r0[0].r);
+    Vec4f p10 = Vec4fLoad(&r0[dx].r);
+    Vec4f p01 = Vec4fLoad(&r1[0].r);
+    Vec4f p11 = Vec4fLoad(&r1[dx].r);
 
-    __m128 res = _mm_mul_ps(p00, _mm_set1_ps(omx * omy));
-    res = _mm_fmadd_ps(p10, _mm_set1_ps(tx * omy), res);
-    res = _mm_fmadd_ps(p01, _mm_set1_ps(omx * ty), res);
-    res = _mm_fmadd_ps(p11, _mm_set1_ps(tx * ty), res);
+    Vec4f res = Vec4fMul(p00, Vec4fSet1(omx * omy));
+    res = Vec4fFmadd(p10, Vec4fSet1(tx * omy), res);
+    res = Vec4fFmadd(p01, Vec4fSet1(omx * ty), res);
+    res = Vec4fFmadd(p11, Vec4fSet1(tx * ty), res);
 
     FloatRGBA out;
-    _mm_store_ps(&out.r, res);
+    Vec4fStore(&out.r, res);
     return out;
 }
 
@@ -654,27 +807,35 @@ inline FloatRGBA SampleWrappedBilinear(const FloatRGBA* img, int32_t w, int32_t 
 }
 
 // ============================================================================
-// AE World 零拷贝像素直接访问器与打包写入器（SSE4.1/AVX2 向量化）
+// AE World 零拷贝像素直接访问器与打包写入器（AVX2 / NEON / 标量）
 // ============================================================================
 template <int BitDepth>
 struct AEWorldOps;
 
 template <>
 struct AEWorldOps<8> {
-    static inline __m128 LoadRGBA(const uint8_t* row, int32_t x) {
+    static inline Vec4f LoadRGBA(const uint8_t* row, int32_t x) {
         constexpr float kInv8 = 1.0f / 255.0f;
+#if defined(TWITCH_SIMD_AVX2)
         uint32_t raw;
         std::memcpy(&raw, row + static_cast<size_t>(x) * 4, 4);
         __m128i v32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(raw))); // [a, r, g, b]
         __m128 vf = _mm_mul_ps(_mm_cvtepi32_ps(v32), _mm_set1_ps(kInv8));
         return _mm_shuffle_ps(vf, vf, _MM_SHUFFLE(0, 3, 2, 1)); // -> [r, g, b, a]
+#else
+        const uint8_t* p = row + static_cast<size_t>(x) * 4;
+        return Vec4fMul(Vec4fSet(static_cast<float>(p[1]), static_cast<float>(p[2]),
+                                 static_cast<float>(p[3]), static_cast<float>(p[0])),
+                        Vec4fSet1(kInv8));
+#endif
     }
     static inline FloatRGBA LoadStruct(const uint8_t* row, int32_t x) {
         FloatRGBA out;
-        _mm_store_ps(&out.r, LoadRGBA(row, x));
+        Vec4fStore(&out.r, LoadRGBA(row, x));
         return out;
     }
     static inline void StoreStruct(uint8_t* row, int32_t x, const FloatRGBA& px) {
+#if defined(TWITCH_SIMD_AVX2)
         __m128 v = _mm_load_ps(&px.r); // [r, g, b, a]
         v = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 1, 0, 3)); // -> [a, r, g, b]
         v = _mm_fmadd_ps(Clamp01Vec(v), _mm_set1_ps(255.0f), _mm_set1_ps(0.5f));
@@ -683,39 +844,66 @@ struct AEWorldOps<8> {
         __m128i v8  = _mm_packus_epi16(v16, v16);
         uint32_t raw = static_cast<uint32_t>(_mm_cvtsi128_si32(v8));
         std::memcpy(row + static_cast<size_t>(x) * 4, &raw, 4);
+#else
+        PF_Pixel8& d = reinterpret_cast<PF_Pixel8*>(row)[x];
+        d.alpha = static_cast<A_u_char>(Clamp01(px.a) * 255.0f + 0.5f);
+        d.red   = static_cast<A_u_char>(Clamp01(px.r) * 255.0f + 0.5f);
+        d.green = static_cast<A_u_char>(Clamp01(px.g) * 255.0f + 0.5f);
+        d.blue  = static_cast<A_u_char>(Clamp01(px.b) * 255.0f + 0.5f);
+#endif
     }
 };
 
 template <>
 struct AEWorldOps<16> {
-    static inline __m128 LoadRGBA(const uint8_t* row, int32_t x) {
+    static inline Vec4f LoadRGBA(const uint8_t* row, int32_t x) {
         constexpr float kInv16 = 1.0f / 32768.0f;
+#if defined(TWITCH_SIMD_AVX2)
         __m128i v64 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(row + static_cast<size_t>(x) * 8));
         __m128i v32 = _mm_cvtepu16_epi32(v64); // [a, r, g, b]
         __m128 vf = _mm_mul_ps(_mm_cvtepi32_ps(v32), _mm_set1_ps(kInv16));
         return _mm_shuffle_ps(vf, vf, _MM_SHUFFLE(0, 3, 2, 1)); // -> [r, g, b, a]
+#else
+        const PF_Pixel16& p = reinterpret_cast<const PF_Pixel16*>(row)[x];
+        return Vec4fMul(Vec4fSet(static_cast<float>(p.red), static_cast<float>(p.green),
+                                 static_cast<float>(p.blue), static_cast<float>(p.alpha)),
+                        Vec4fSet1(kInv16));
+#endif
     }
     static inline FloatRGBA LoadStruct(const uint8_t* row, int32_t x) {
         FloatRGBA out;
-        _mm_store_ps(&out.r, LoadRGBA(row, x));
+        Vec4fStore(&out.r, LoadRGBA(row, x));
         return out;
     }
     static inline void StoreStruct(uint8_t* row, int32_t x, const FloatRGBA& px) {
+#if defined(TWITCH_SIMD_AVX2)
         __m128 v = _mm_load_ps(&px.r);
         v = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 1, 0, 3)); // [a, r, g, b]
         v = _mm_fmadd_ps(Clamp01Vec(v), _mm_set1_ps(32768.0f), _mm_set1_ps(0.5f));
         __m128i vi = _mm_cvttps_epi32(v);
         __m128i v16 = _mm_packus_epi32(vi, vi);
         _mm_storel_epi64(reinterpret_cast<__m128i*>(row + static_cast<size_t>(x) * 8), v16);
+#else
+        PF_Pixel16& d = reinterpret_cast<PF_Pixel16*>(row)[x];
+        d.alpha = static_cast<A_u_short>(Clamp01(px.a) * 32768.0f + 0.5f);
+        d.red   = static_cast<A_u_short>(Clamp01(px.r) * 32768.0f + 0.5f);
+        d.green = static_cast<A_u_short>(Clamp01(px.g) * 32768.0f + 0.5f);
+        d.blue  = static_cast<A_u_short>(Clamp01(px.b) * 32768.0f + 0.5f);
+#endif
     }
 };
 
 template <>
 struct AEWorldOps<32> {
-    static inline __m128 LoadRGBA(const uint8_t* row, int32_t x) {
+    static inline Vec4f LoadRGBA(const uint8_t* row, int32_t x) {
         // PF_PixelFloat 内存顺序: [a, r, g, b]，重排为 [r, g, b, a]
+#if defined(TWITCH_SIMD_AVX2)
         __m128 argb = _mm_loadu_ps(&reinterpret_cast<const PF_PixelFloat*>(row)[x].alpha);
         return _mm_shuffle_ps(argb, argb, _MM_SHUFFLE(0, 3, 2, 1));
+#else
+        const PF_PixelFloat& p = reinterpret_cast<const PF_PixelFloat*>(row)[x];
+        return Vec4fSet(p.red, p.green, p.blue, p.alpha);
+#endif
     }
     static inline FloatRGBA LoadStruct(const uint8_t* row, int32_t x) {
         const PF_PixelFloat& p = reinterpret_cast<const PF_PixelFloat*>(row)[x];
@@ -753,18 +941,18 @@ inline FloatRGBA SampleAEWorldWrappedBilinear(
     const uint8_t* r1 = (y0 < h - 1) ? (r0 + rb) : r0;
     const int32_t x1 = (x0 < w - 1) ? (x0 + 1) : x0;
 
-    __m128 p00 = AEWorldOps<BitDepth>::LoadRGBA(r0, x0);
-    __m128 p10 = AEWorldOps<BitDepth>::LoadRGBA(r0, x1);
-    __m128 p01 = AEWorldOps<BitDepth>::LoadRGBA(r1, x0);
-    __m128 p11 = AEWorldOps<BitDepth>::LoadRGBA(r1, x1);
+    Vec4f p00 = AEWorldOps<BitDepth>::LoadRGBA(r0, x0);
+    Vec4f p10 = AEWorldOps<BitDepth>::LoadRGBA(r0, x1);
+    Vec4f p01 = AEWorldOps<BitDepth>::LoadRGBA(r1, x0);
+    Vec4f p11 = AEWorldOps<BitDepth>::LoadRGBA(r1, x1);
 
-    __m128 res = _mm_mul_ps(p00, _mm_set1_ps(omx * omy));
-    res = _mm_fmadd_ps(p10, _mm_set1_ps(tx * omy), res);
-    res = _mm_fmadd_ps(p01, _mm_set1_ps(omx * ty), res);
-    res = _mm_fmadd_ps(p11, _mm_set1_ps(tx * ty), res);
+    Vec4f res = Vec4fMul(p00, Vec4fSet1(omx * omy));
+    res = Vec4fFmadd(p10, Vec4fSet1(tx * omy), res);
+    res = Vec4fFmadd(p01, Vec4fSet1(omx * ty), res);
+    res = Vec4fFmadd(p11, Vec4fSet1(tx * ty), res);
 
     FloatRGBA out;
-    _mm_store_ps(&out.r, res);
+    Vec4fStore(&out.r, res);
     return out;
 }
 
@@ -1219,22 +1407,22 @@ inline void RunStage2_CrashZoomCPU(
                 // 射线从中心 (ox,oy) 指向画幅边缘，r < floor(dist) 严格落在画幅内部，零分支直接双线性采样
                 const int32_t safe_k = (std::min)(max_k, (std::max)(0, static_cast<int32_t>(std::floor(dist)) - 1));
 
-                __m256d acc = _mm256_setzero_pd();
+                Vec4d acc = Vec4dZero();
                 double sx = ox, sy = oy;
                 for (int32_t r = 0; r < safe_k; ++r) {
-                    _mm256_store_pd(&psum[r].r, acc);
+                    Vec4dStore(&psum[r].r, acc);
                     FloatRGBA s = SampleDirectBilinearInterior(src_premul, w, sx, sy);
                     sx += ux; sy += uy;
                     samp[r] = s;
-                    acc = _mm256_add_pd(acc, _mm256_cvtps_pd(_mm_load_ps(&s.r)));
+                    acc = Vec4dAdd(acc, Vec4dFromFloat(Vec4fLoad(&s.r)));
                 }
                 for (int32_t r = safe_k; r <= max_k; ++r) {
-                    _mm256_store_pd(&psum[r].r, acc);
+                    Vec4dStore(&psum[r].r, acc);
                     FloatRGBA s = SampleWrappedBilinear(src_premul, w, h, ox + ux * r, oy + uy * r, bmode);
                     samp[r] = s;
-                    acc = _mm256_add_pd(acc, _mm256_cvtps_pd(_mm_load_ps(&s.r)));
+                    acc = Vec4dAdd(acc, Vec4dFromFloat(Vec4fLoad(&s.r)));
                 }
-                _mm256_store_pd(&psum[max_k + 1].r, acc);
+                Vec4dStore(&psum[max_k + 1].r, acc);
                 samp[max_k + 1] = samp[max_k];
 
                 for (int32_t r = 0; r < rlen; ++r) {
@@ -1248,13 +1436,13 @@ inline void RunStage2_CrashZoomCPU(
                     const double f1 = hi - static_cast<double>(i1);
                     const double inv_len = 1.0 / (hi - lo);
 
-                    __m256d diff = _mm256_sub_pd(_mm256_load_pd(&psum[i1].r), _mm256_load_pd(&psum[i0].r));
-                    __m256d s0 = _mm256_cvtps_pd(_mm_load_ps(&samp[i0].r));
-                    __m256d s1 = _mm256_cvtps_pd(_mm_load_ps(&samp[i1].r));
-                    diff = _mm256_fmadd_pd(s1, _mm256_set1_pd(f1), diff);
-                    diff = _mm256_fmadd_pd(s0, _mm256_set1_pd(f0), diff);
-                    __m128 res = _mm256_cvtpd_ps(_mm256_mul_pd(diff, _mm256_set1_pd(inv_len)));
-                    _mm_store_ps(&out_ray[r].r, res);
+                    Vec4d diff = Vec4dSub(Vec4dLoad(&psum[i1].r), Vec4dLoad(&psum[i0].r));
+                    Vec4d s0 = Vec4dFromFloat(Vec4fLoad(&samp[i0].r));
+                    Vec4d s1 = Vec4dFromFloat(Vec4fLoad(&samp[i1].r));
+                    diff = Vec4dFmadd(s1, Vec4dSet1(f1), diff);
+                    diff = Vec4dFmadd(s0, Vec4dSet1(f0), diff);
+                    Vec4f res = Vec4dToFloat(Vec4dMul(diff, Vec4dSet1(inv_len)));
+                    Vec4fStore(&out_ray[r].r, res);
                 }
             }
         });
@@ -1319,12 +1507,12 @@ inline void RunStage2_CrashZoomCPU(
 
                         const float wp0 = 1.0f - fp, wp1 = fp;
                         const float wr0 = 1.0f - fr, wr1 = fr;
-                        __m128 v0 = _mm_fmadd_ps(_mm_load_ps(&rayB[r0_b].r), _mm_set1_ps(wp1),
-                                                 _mm_mul_ps(_mm_load_ps(&rayA[r0_a].r), _mm_set1_ps(wp0)));
-                        __m128 v1 = _mm_fmadd_ps(_mm_load_ps(&rayB[r1_b].r), _mm_set1_ps(wp1),
-                                                 _mm_mul_ps(_mm_load_ps(&rayA[r1_a].r), _mm_set1_ps(wp0)));
-                        __m128 res = _mm_fmadd_ps(v1, _mm_set1_ps(wr1), _mm_mul_ps(v0, _mm_set1_ps(wr0)));
-                        _mm_store_ps(&px.r, res);
+                        Vec4f v0 = Vec4fFmadd(Vec4fLoad(&rayB[r0_b].r), Vec4fSet1(wp1),
+                                              Vec4fMul(Vec4fLoad(&rayA[r0_a].r), Vec4fSet1(wp0)));
+                        Vec4f v1 = Vec4fFmadd(Vec4fLoad(&rayB[r1_b].r), Vec4fSet1(wp1),
+                                              Vec4fMul(Vec4fLoad(&rayA[r1_a].r), Vec4fSet1(wp0)));
+                        Vec4f res = Vec4fFmadd(v1, Vec4fSet1(wr1), Vec4fMul(v0, Vec4fSet1(wr0)));
+                        Vec4fStore(&px.r, res);
                     }
                     if (output_premul) LiftAlphaPremul(px);
                     else LiftAlphaAndUnpremul(px);
@@ -1357,25 +1545,25 @@ inline void RunStage2_CrashZoomCPU(
                     const double len = hi - lo;
                     int32_t i0 = static_cast<int32_t>(std::floor(lo));
                     int32_t i1 = static_cast<int32_t>(std::floor(hi));
-                    __m256d acc = _mm256_setzero_pd();
+                    Vec4d acc = Vec4dZero();
                     if (i0 == i1) {
                         FloatRGBA s = SampleWrappedBilinear(src_premul, w, h, ox + ux * i0, oy + uy * i0, bmode);
-                        acc = _mm256_mul_pd(_mm256_cvtps_pd(_mm_load_ps(&s.r)), _mm256_set1_pd(len));
+                        acc = Vec4dMul(Vec4dFromFloat(Vec4fLoad(&s.r)), Vec4dSet1(len));
                     } else {
                         double w0 = static_cast<double>(i0 + 1) - lo;
                         FloatRGBA s0 = SampleWrappedBilinear(src_premul, w, h, ox + ux * i0, oy + uy * i0, bmode);
-                        acc = _mm256_mul_pd(_mm256_cvtps_pd(_mm_load_ps(&s0.r)), _mm256_set1_pd(w0));
+                        acc = Vec4dMul(Vec4dFromFloat(Vec4fLoad(&s0.r)), Vec4dSet1(w0));
                         for (int32_t k = i0 + 1; k < i1; ++k) {
                             FloatRGBA sk = SampleWrappedBilinear(src_premul, w, h, ox + ux * k, oy + uy * k, bmode);
-                            acc = _mm256_add_pd(acc, _mm256_cvtps_pd(_mm_load_ps(&sk.r)));
+                            acc = Vec4dAdd(acc, Vec4dFromFloat(Vec4fLoad(&sk.r)));
                         }
                         double w1 = hi - static_cast<double>(i1);
                         if (w1 > 1e-7) {
                             FloatRGBA s1 = SampleWrappedBilinear(src_premul, w, h, ox + ux * i1, oy + uy * i1, bmode);
-                            acc = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm_load_ps(&s1.r)), _mm256_set1_pd(w1), acc);
+                            acc = Vec4dFmadd(Vec4dFromFloat(Vec4fLoad(&s1.r)), Vec4dSet1(w1), acc);
                         }
                     }
-                    _mm_store_ps(&px.r, _mm256_cvtpd_ps(_mm256_mul_pd(acc, _mm256_set1_pd(1.0 / len))));
+                    Vec4fStore(&px.r, Vec4dToFloat(Vec4dMul(acc, Vec4dSet1(1.0 / len))));
                 }
                 if (output_premul) LiftAlphaPremul(px);
                 else LiftAlphaAndUnpremul(px);
@@ -1452,32 +1640,32 @@ inline FloatRGBA DirBlurRayCPUFallback(
     const double R = len * 0.5;
     const double ux = vx / len, uy = vy / len;
     const int32_t ir = static_cast<int32_t>(std::floor(R));
-    __m256d acc = _mm256_setzero_pd();
+    Vec4d acc = Vec4dZero();
     if (ir <= 128) {
         const double frac = R - static_cast<double>(ir);
         for (int32_t k = -ir; k <= ir; ++k) {
             FloatRGBA s = SampleWrappedBilinear(src, w, h, fx + ux * k, fy + uy * k, bmode);
-            acc = _mm256_add_pd(acc, _mm256_cvtps_pd(_mm_load_ps(&s.r)));
+            acc = Vec4dAdd(acc, Vec4dFromFloat(Vec4fLoad(&s.r)));
         }
         if (frac > 1e-6) {
             const double fe = static_cast<double>(ir + 1);
             FloatRGBA sp = SampleWrappedBilinear(src, w, h, fx + ux * fe, fy + uy * fe, bmode);
             FloatRGBA sn = SampleWrappedBilinear(src, w, h, fx - ux * fe, fy - uy * fe, bmode);
-            __m128 se = _mm_add_ps(_mm_load_ps(&sp.r), _mm_load_ps(&sn.r));
-            acc = _mm256_fmadd_pd(_mm256_cvtps_pd(se), _mm256_set1_pd(frac), acc);
+            Vec4f se = Vec4fAdd(Vec4fLoad(&sp.r), Vec4fLoad(&sn.r));
+            acc = Vec4dFmadd(Vec4dFromFloat(se), Vec4dSet1(frac), acc);
         }
-        acc = _mm256_mul_pd(acc, _mm256_set1_pd(1.0 / (R * 2.0 + 1.0)));
+        acc = Vec4dMul(acc, Vec4dSet1(1.0 / (R * 2.0 + 1.0)));
     } else {
         const double step = R * (1.0 / 128.0);
         for (int32_t k = -128; k <= 128; ++k) {
             const double d = static_cast<double>(k) * step;
             FloatRGBA s = SampleWrappedBilinear(src, w, h, fx + ux * d, fy + uy * d, bmode);
-            acc = _mm256_add_pd(acc, _mm256_cvtps_pd(_mm_load_ps(&s.r)));
+            acc = Vec4dAdd(acc, Vec4dFromFloat(Vec4fLoad(&s.r)));
         }
-        acc = _mm256_mul_pd(acc, _mm256_set1_pd(1.0 / 257.0));
+        acc = Vec4dMul(acc, Vec4dSet1(1.0 / 257.0));
     }
     FloatRGBA out;
-    _mm_store_ps(&out.r, _mm256_cvtpd_ps(acc));
+    Vec4fStore(&out.r, Vec4dToFloat(acc));
     return out;
 }
 
@@ -1536,12 +1724,12 @@ inline void RunStage3_DirectionBlurCPU(
         const int32_t ir = static_cast<int32_t>(std::floor(dp.radius));
         const double frac = dp.radius - static_cast<double>(ir);
         const double inv_w = 1.0 / (dp.radius * 2.0 + 1.0);
-        const __m256d v_frac = _mm256_set1_pd(frac);
-        const __m256d v_invw = _mm256_set1_pd(inv_w);
+        const Vec4d v_frac = Vec4dSet1(frac);
+        const Vec4d v_invw = Vec4dSet1(inv_w);
         const int32_t inner_lo = (std::min)(rw, ir + 1);
         const int32_t inner_hi = (std::max)(inner_lo, rw - ir - 1);
 
-        // Pass 1：旋转采样 + AVX2 __m256d O(1) 滑窗连续盒式滤波（内段零 MirrorGlowIdx 调用）
+        // Pass 1：旋转采样 + Vec4d O(1) 滑窗连续盒式滤波（内段零 MirrorGlowIdx 调用）
         AdaptiveRowPool::Instance().ParallelForRows(rh, [&](int32_t y0, int32_t y1) {
             std::vector<FloatRGBA> line(static_cast<size_t>(rw));
             for (int32_t y = y0; y < y1; ++y) {
@@ -1554,29 +1742,29 @@ inline void RunStage3_DirectionBlurCPU(
                     sy += neg_s;
                 }
 
-                __m256d acc = _mm256_setzero_pd();
+                Vec4d acc = Vec4dZero();
                 for (int32_t k = -ir; k <= ir; ++k) {
-                    acc = _mm256_add_pd(acc, _mm256_cvtps_pd(_mm_load_ps(&line[MirrorGlowIdx(k, rw)].r)));
+                    acc = Vec4dAdd(acc, Vec4dFromFloat(Vec4fLoad(&line[MirrorGlowIdx(k, rw)].r)));
                 }
                 FloatRGBA* out_row = rot_buf + static_cast<size_t>(y) * rw;
 
                 auto step_edge = [&](int32_t x) {
-                    __m256d v_hi  = _mm256_cvtps_pd(_mm_load_ps(&line[MirrorGlowIdx(x + ir + 1, rw)].r));
-                    __m256d v_lo  = _mm256_cvtps_pd(_mm_load_ps(&line[MirrorGlowIdx(x - ir - 1, rw)].r));
-                    __m256d v_out = _mm256_cvtps_pd(_mm_load_ps(&line[MirrorGlowIdx(x - ir,     rw)].r));
-                    __m256d sum = _mm256_fmadd_pd(_mm256_add_pd(v_hi, v_lo), v_frac, acc);
-                    _mm_store_ps(&out_row[x].r, _mm256_cvtpd_ps(_mm256_mul_pd(sum, v_invw)));
-                    acc = _mm256_add_pd(acc, _mm256_sub_pd(v_hi, v_out));
+                    Vec4d v_hi  = Vec4dFromFloat(Vec4fLoad(&line[MirrorGlowIdx(x + ir + 1, rw)].r));
+                    Vec4d v_lo  = Vec4dFromFloat(Vec4fLoad(&line[MirrorGlowIdx(x - ir - 1, rw)].r));
+                    Vec4d v_out = Vec4dFromFloat(Vec4fLoad(&line[MirrorGlowIdx(x - ir,     rw)].r));
+                    Vec4d sum = Vec4dFmadd(Vec4dAdd(v_hi, v_lo), v_frac, acc);
+                    Vec4fStore(&out_row[x].r, Vec4dToFloat(Vec4dMul(sum, v_invw)));
+                    acc = Vec4dAdd(acc, Vec4dSub(v_hi, v_out));
                 };
 
                 for (int32_t x = 0; x < inner_lo; ++x) step_edge(x);
                 for (int32_t x = inner_lo; x < inner_hi; ++x) {
-                    __m256d v_hi  = _mm256_cvtps_pd(_mm_load_ps(&line[x + ir + 1].r));
-                    __m256d v_lo  = _mm256_cvtps_pd(_mm_load_ps(&line[x - ir - 1].r));
-                    __m256d v_out = _mm256_cvtps_pd(_mm_load_ps(&line[x - ir    ].r));
-                    __m256d sum = _mm256_fmadd_pd(_mm256_add_pd(v_hi, v_lo), v_frac, acc);
-                    _mm_store_ps(&out_row[x].r, _mm256_cvtpd_ps(_mm256_mul_pd(sum, v_invw)));
-                    acc = _mm256_add_pd(acc, _mm256_sub_pd(v_hi, v_out));
+                    Vec4d v_hi  = Vec4dFromFloat(Vec4fLoad(&line[x + ir + 1].r));
+                    Vec4d v_lo  = Vec4dFromFloat(Vec4fLoad(&line[x - ir - 1].r));
+                    Vec4d v_out = Vec4dFromFloat(Vec4fLoad(&line[x - ir    ].r));
+                    Vec4d sum = Vec4dFmadd(Vec4dAdd(v_hi, v_lo), v_frac, acc);
+                    Vec4fStore(&out_row[x].r, Vec4dToFloat(Vec4dMul(sum, v_invw)));
+                    acc = Vec4dAdd(acc, Vec4dSub(v_hi, v_out));
                 }
                 for (int32_t x = inner_hi; x < rw; ++x) step_edge(x);
             }
@@ -1774,40 +1962,40 @@ inline void ExactGlowBlur1DLine(
         ext[pad + n + j] = in_line[GlowIdx1D(n + j, n, bmode)];
     }
 
-    // 融合计算一阶前缀和 p1 与二阶前缀和 p2（单遍顺序访存 + AVX2 __m256d）
-    __m256d acc1 = _mm256_setzero_pd();
-    __m256d acc2 = _mm256_setzero_pd();
-    _mm256_store_pd(&p1[0].r, acc1);
-    _mm256_store_pd(&p2[0].r, acc2);
+    // 融合计算一阶前缀和 p1 与二阶前缀和 p2（单遍顺序访存 + Vec4d）
+    Vec4d acc1 = Vec4dZero();
+    Vec4d acc2 = Vec4dZero();
+    Vec4dStore(&p1[0].r, acc1);
+    Vec4dStore(&p2[0].r, acc2);
     for (int32_t j = 0; j < total; ++j) {
-        acc2 = _mm256_add_pd(acc2, acc1);
-        _mm256_store_pd(&p2[j + 1].r, acc2);
-        __m256d v = _mm256_cvtps_pd(_mm_load_ps(&ext[j].r));
-        acc1 = _mm256_add_pd(acc1, v);
-        _mm256_store_pd(&p1[j + 1].r, acc1);
+        acc2 = Vec4dAdd(acc2, acc1);
+        Vec4dStore(&p2[j + 1].r, acc2);
+        Vec4d v = Vec4dFromFloat(Vec4fLoad(&ext[j].r));
+        acc1 = Vec4dAdd(acc1, v);
+        Vec4dStore(&p1[j + 1].r, acc1);
     }
-    acc2 = _mm256_add_pd(acc2, acc1);
-    _mm256_store_pd(&p2[total + 1].r, acc2);
+    acc2 = Vec4dAdd(acc2, acc1);
+    Vec4dStore(&p2[total + 1].r, acc2);
 
-    const __m256d v_two = _mm256_set1_pd(2.0);
-    const __m256d v_fmh = _mm256_set1_pd(f_mhalf);
-    const __m256d v_fh  = _mm256_set1_pd(f_half);
-    const __m256d v_inv = _mm256_set1_pd(inv_denom);
+    const Vec4d v_two = Vec4dSet1(2.0);
+    const Vec4d v_fmh = Vec4dSet1(f_mhalf);
+    const Vec4d v_fh  = Vec4dSet1(f_half);
+    const Vec4d v_inv = Vec4dSet1(inv_denom);
 
     for (int32_t i = 0; i < n; ++i) {
         const int32_t c = i + pad + 1;
-        __m256d tri = _mm256_add_pd(_mm256_load_pd(&p2[c + M].r), _mm256_load_pd(&p2[c - M].r));
-        tri = _mm256_fnmadd_pd(v_two, _mm256_load_pd(&p2[c].r), tri);
+        Vec4d tri = Vec4dAdd(Vec4dLoad(&p2[c + M].r), Vec4dLoad(&p2[c - M].r));
+        tri = Vec4dFnmadd(v_two, Vec4dLoad(&p2[c].r), tri);
 
-        __m256d box = _mm256_sub_pd(_mm256_load_pd(&p1[c + N].r), _mm256_load_pd(&p1[c - N - 1].r));
-        __m128 edge_f = _mm_add_ps(_mm_load_ps(&ext[i + pad - M].r), _mm_load_ps(&ext[i + pad + M].r));
-        __m256d edge = _mm256_cvtps_pd(edge_f);
+        Vec4d box = Vec4dSub(Vec4dLoad(&p1[c + N].r), Vec4dLoad(&p1[c - N - 1].r));
+        Vec4f edge_f = Vec4fAdd(Vec4fLoad(&ext[i + pad - M].r), Vec4fLoad(&ext[i + pad + M].r));
+        Vec4d edge = Vec4dFromFloat(edge_f);
 
-        __m256d sum = _mm256_fmadd_pd(box, v_fmh, tri);
-        sum = _mm256_fmadd_pd(edge, v_fh, sum);
-        __m128 res = _mm256_cvtpd_ps(_mm256_mul_pd(sum, v_inv));
+        Vec4d sum = Vec4dFmadd(box, v_fmh, tri);
+        sum = Vec4dFmadd(edge, v_fh, sum);
+        Vec4f res = Vec4dToFloat(Vec4dMul(sum, v_inv));
         if (clamp_out) res = Clamp01Vec(res);
-        _mm_store_ps(&out_line[i].r, res);
+        Vec4fStore(&out_line[i].r, res);
     }
 }
 
@@ -2149,13 +2337,13 @@ inline void RunStage4_LensBlurSpatialCPU(
             FloatRGBA* out_row = dst_premul + static_cast<size_t>(y) * w;
             const bool y_in = (y >= ir && y < h - ir);
             for (int32_t x = 0; x < w; ++x) {
-                __m128 acc = _mm_setzero_ps();
+                Vec4f acc = Vec4fZero();
                 if (y_in && x >= ir && x < w - ir) {
                     const FloatRGBA* center = src_inout_lin + static_cast<size_t>(y) * w + x;
                     for (int32_t i = 0; i < n_taps; ++i) {
                         const Tap& tp = tap_ptr[i];
-                        __m128 p = _mm_load_ps(&center[static_cast<ptrdiff_t>(tp.dy) * w + tp.dx].r);
-                        acc = _mm_fmadd_ps(p, _mm_set1_ps(tp.wt), acc);
+                        Vec4f p = Vec4fLoad(&center[static_cast<ptrdiff_t>(tp.dy) * w + tp.dx].r);
+                        acc = Vec4fFmadd(p, Vec4fSet1(tp.wt), acc);
                     }
                 } else {
                     for (int32_t i = 0; i < n_taps; ++i) {
@@ -2164,13 +2352,13 @@ inline void RunStage4_LensBlurSpatialCPU(
                         int32_t sx = WrapIntCoord(x + tp.dx, w, bmode, vx);
                         int32_t sy = WrapIntCoord(y + tp.dy, h, bmode, vy);
                         if (vx && vy) {
-                            __m128 p = _mm_load_ps(&src_inout_lin[static_cast<size_t>(sy) * w + sx].r);
-                            acc = _mm_fmadd_ps(p, _mm_set1_ps(tp.wt), acc);
+                            Vec4f p = Vec4fLoad(&src_inout_lin[static_cast<size_t>(sy) * w + sx].r);
+                            acc = Vec4fFmadd(p, Vec4fSet1(tp.wt), acc);
                         }
                     }
                 }
                 FloatRGBA tmp_px;
-                _mm_store_ps(&tmp_px.r, acc);
+                Vec4fStore(&tmp_px.r, acc);
                 float r = glut.FromLinear(tmp_px.r);
                 float g = glut.FromLinear(tmp_px.g);
                 float b = glut.FromLinear(tmp_px.b);
@@ -2220,12 +2408,12 @@ inline void RunStage4_LensBlurVogelFallbackCPU(
             const bool y_in = (y >= reach && y < h - reach);
             for (int32_t x = 0; x < w; ++x) {
                 const float fx = static_cast<float>(x) + 0.5f;
-                __m128 acc = _mm_setzero_ps();
+                Vec4f acc = Vec4fZero();
                 if (y_in && x >= reach && x < w - reach) {
                     for (int i = 0; i < kN; ++i) {
                         int32_t sx = static_cast<int32_t>(std::floor(fx + off_x[i]));
                         int32_t sy = static_cast<int32_t>(std::floor(fy + off_y[i]));
-                        acc = _mm_add_ps(acc, _mm_load_ps(&src_inout_lin[static_cast<size_t>(sy) * w + sx].r));
+                        acc = Vec4fAdd(acc, Vec4fLoad(&src_inout_lin[static_cast<size_t>(sy) * w + sx].r));
                     }
                 } else {
                     for (int i = 0; i < kN; ++i) {
@@ -2235,12 +2423,12 @@ inline void RunStage4_LensBlurVogelFallbackCPU(
                         int32_t sx = WrapIntCoord(sx_raw, w, bmode, vx);
                         int32_t sy = WrapIntCoord(sy_raw, h, bmode, vy);
                         if (vx && vy) {
-                            acc = _mm_add_ps(acc, _mm_load_ps(&src_inout_lin[static_cast<size_t>(sy) * w + sx].r));
+                            acc = Vec4fAdd(acc, Vec4fLoad(&src_inout_lin[static_cast<size_t>(sy) * w + sx].r));
                         }
                     }
                 }
                 FloatRGBA px;
-                _mm_store_ps(&px.r, _mm_mul_ps(acc, _mm_set1_ps(kInvN)));
+                Vec4fStore(&px.r, Vec4fMul(acc, Vec4fSet1(kInvN)));
                 float r = glut.FromLinear(px.r);
                 float g = glut.FromLinear(px.g);
                 float b = glut.FromLinear(px.b);

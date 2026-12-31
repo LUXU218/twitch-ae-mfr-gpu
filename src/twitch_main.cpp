@@ -1,8 +1,16 @@
 // Twitch MFR + GPU Accelerated After Effects Plugin 主入口
-// 支持：AE SmartFX、8/16/32bpc CPU 多帧渲染 (MFR)、CUDA PTX + OpenCL C 双原生 GPU 加速
+// 支持：AE SmartFX、8/16/32bpc CPU 多帧渲染 (MFR)、Windows CUDA/OpenCL 与 macOS Metal 原生 GPU 加速
 
+#ifdef _WIN32
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
+#define TWITCH_EXPORT __declspec(dllexport)
+#else
+#define TWITCH_EXPORT __attribute__((visibility("default")))
+#endif
+
 #include "ae_abi.h"
 #include "twitch_params.h"
 #include "twitch_engine.h"
@@ -75,7 +83,11 @@ static PF_Err HandleAbout(PF_InData*, PF_OutData* out_data) {
         std::snprintf(
             out_data->return_msg,
             sizeof(out_data->return_msg),
+#ifdef __APPLE__
+            "Twitch 2.0 (MFR + Metal GPU Accelerated)\r"
+#else
             "Twitch 2.0 (MFR + CUDA/OpenCL GPU Accelerated)\r"
+#endif
             "Full 6-operator procedural glitch/twitch engine.\r"
             "Supports Multi-Frame Rendering & 8/16/32bpc + GPU F32.");
     }
@@ -489,7 +501,7 @@ static PF_Err HandleLegacyRender(PF_InData* in_data, PF_OutData*, PF_ParamDef* p
 
 } // namespace
 
-extern "C" __declspec(dllexport) PF_Err EntryPointFunc(
+extern "C" TWITCH_EXPORT PF_Err EntryPointFunc(
     PF_Cmd cmd,
     PF_InData* in_data,
     PF_OutData* out_data,
@@ -530,9 +542,11 @@ extern "C" __declspec(dllexport) PF_Err EntryPointFunc(
     }
 }
 
+#ifdef _WIN32
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinst);
     }
     return TRUE;
 }
+#endif

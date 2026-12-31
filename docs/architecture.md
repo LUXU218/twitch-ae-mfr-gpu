@@ -9,26 +9,27 @@
 
 ```mermaid
 flowchart TD
-    AE["After Effects 主程序<br/>(SmartFX + MFR 多线程调度)"] -->|扫描 PiPL 身份证| PIPL["gen_pipl.py / twitch_pipl.bin<br/>MatchName · 版本号 · MFR/GPU 标志"]
+    AE["After Effects 主程序<br/>(SmartFX + MFR 多线程调度)"] -->|扫描 PiPL 身份证| PIPL["gen_pipl.py / twitch_pipl.bin / Twitch.rsrc<br/>MatchName · 版本号 · MFR/GPU 标志"]
     AE -->|EntryPointFunc| MAIN["twitch_main.cpp<br/>命令分发 / UI 联动 / PreRender 签出"]
     MAIN -->|参数注册与按需签出| PARAM["twitch_params.h<br/>参数面板定义与线程安全签出"]
     MAIN -->|计算当前帧状态| ENG["twitch_engine.h<br/>无状态 LCG 跳跃 + 脉冲包络引擎"]
-    MAIN -->|GPU 渲染路径| GPU["twitch_gpu.cpp + twitch_gpu_kernels.h<br/>CUDA PTX 7.0 / OpenCL C 1.2 双后端"]
-    MAIN -->|CPU 回退 / 8·16·32bpc| CPU["twitch_cpu.h<br/>AVX2 + Mixed-Radix FFT + 内存池"]
-    MAIN -.->|底层二进制接口定义| ABI["ae_abi.h<br/>手写 x64 C ABI 结构体定义"]
+    MAIN -->|GPU 渲染路径| GPU["Windows: twitch_gpu.cpp + CUDA/OpenCL<br/>macOS: twitch_gpu_metal.mm + Metal"]
+    MAIN -->|CPU 回退 / 8·16·32bpc| CPU["twitch_cpu.h<br/>AVX2 / NEON / 标量 + Mixed-Radix FFT + 内存池"]
+    MAIN -.->|底层二进制接口定义| ABI["ae_abi.h<br/>手写双端 64 位 C ABI 结构体定义"]
 ```
 
 对照源码目录 `src/`，每个文件的职责如下：
 
 | 文件 | 核心作用 |
 | :--- | :--- |
-| `ae_abi.h` | 精简版 AE 64 位 C ABI 头文件（含 `PF_Cmd`、`PF_InData`、`PF_GPUDeviceSuite1` 等结构体并用 `static_assert` 锁定内存偏移），**因此无需下载庞大的 Adobe 官方 AE SDK**。 |
-| `gen_pipl.py` + `twitch_pipl.rc` | 按 Adobe `8BIM` 字节格式直接生成二进制 PiPL 资源（插件身份证）。关键字段 `eMNA = "Videocopilot Twitch"` 保证旧 `.aep` 工程无缝识别，`eSVR = 13.25` 兼容 AE 2020~2027 且保住 MFR。 |
-| `twitch_params.h` | 注册与原版顺序/ID 一致的全部参数控件，并在 `PreRender` 中**按算子开关按需签出**（未勾选的算子跳过无用参数读取）。 |
+| `ae_abi.h` | 精简版 AE 双端 64 位 C ABI 头文件（含 `PF_Cmd`、`PF_InData`、`PF_GPUDeviceSuite1` 及 Windows/macOS `PF_GPUDeviceInfo` 布局，通过 `static_assert` 锁定内存偏移），无需安装 Adobe 官方 AE SDK。 |
+| `gen_pipl.py` + `twitch_pipl.rc` | 按 Adobe `8BIM` 格式直接生成 Windows 二进制 PiPL 或 macOS Classic Data-Fork `.rsrc`（声明 `mi64` 与 `ma64` 双架构入口）。`eMNA = "Videocopilot Twitch"` 兼容旧 `.aep` 工程，`eSVR = 13.25` 兼容 AE 2020~2027 且保住 MFR。 |
+| `twitch_params.h` | 注册与原版顺序/ID 一致的全部参数控件（Windows 转 CP_ACP/GBK，macOS 输出 UTF-8），并在 `PreRender` 中按算子开关按需签出。 |
 | `twitch_main.cpp` | 插件总入口（`EntryPointFunc`）：处理开机注册、勾选开关联动置灰 UI、SmartFX 预检签出（含唯一 `checkout_id` 防报错与 Time 算子跨帧采样）以及 GPU/CPU 渲染分发。 |
 | `twitch_engine.h` | **纯数学无状态引擎**：根据当前帧号与随机种子，独立算出 6 大算子（Blur / Color / Light / Scale / Slide / Time）该帧的精确抖动幅度与偏移。 |
-| `twitch_gpu_kernels.h` + `twitch_gpu.cpp` | **双原生 GPU 渲染引擎**：内嵌 CUDA PTX 7.0 与 OpenCL C 1.2 核函数，运行时动态加载显卡驱动编译执行，带乒乓显存复用与并发显存闸门。 |
-| `twitch_cpu.h` | **8/16/32bpc CPU 渲染引擎**：AVX2/FMA3 向量化、Mixed-Radix FFT 大半径散景卷积、以及按物理内存比例封顶的复用内存池。 |
+| `twitch_gpu_kernels.h` + `twitch_gpu.cpp` | **Windows GPU 渲染引擎**：内嵌 CUDA PTX 7.0 与 OpenCL C 1.2 核函数，运行时动态加载显卡驱动编译执行，带乒乓显存复用与并发显存闸门。 |
+| `twitch_gpu_metal_kernels.h` + `twitch_gpu_metal.mm` | **macOS Metal GPU 渲染引擎**：内嵌 MSL 核函数，运行时通过 `id<MTLDevice>` 编译并缓存 12 个计算管线状态，动态适配 Metal 32KB Threadgroup Memory 上限与显存闸门。 |
+| `twitch_cpu.h` | **8/16/32bpc CPU 渲染引擎**：按目标平台自动选择 x86 AVX2+FMA3、ARM64 NEON 或标量回退，配合 Mixed-Radix FFT 与按物理内存比例封顶的复用内存池。 |
 
 ---
 
@@ -77,12 +78,10 @@ flowchart LR
 
 ## 四、核心原理 3：零依赖原生 GPU 加速与防爆显存机制
 
-### 1. 为什么不装 CUDA Toolkit 也能编译出原生 CUDA + OpenCL 插件？
-常规 GPU 插件必须装几个 G 的 CUDA Toolkit（用 `nvcc` 编译 `.cu`）。本插件走了更轻量的底层路线：
-- 在 `twitch_gpu_kernels.h` 中直接以字符串形式内嵌两套完整核函数源码：
-  - **CUDA PTX 7.0**（NVIDIA 通用虚拟指令集，供 N 卡使用）；
-  - **OpenCL C 1.2**（跨厂商通用内核，供 AMD / Intel / 兼容模式使用）。
-- 插件在 AE 中启动后，通过 Windows `LoadLibrary` 动态加载系统显卡驱动自带的 `nvcuda.dll` 或 `OpenCL.dll`，由显卡驱动现场 JIT 编译为适配当前显卡架构的原生机器码并缓存复用。
+### 1. 为什么不装 CUDA Toolkit / AE SDK 也能双端编译出原生 GPU 插件？
+常规 GPU 插件通常依赖外部 SDK 与独立着色器构建工具链。本插件采用运行时内嵌编译路线：
+- **Windows 端（`twitch_gpu_kernels.h` + `twitch_gpu.cpp`）**：以字符串内嵌 **CUDA PTX 7.0**（NVIDIA）与 **OpenCL C 1.2**（AMD / Intel），启动后通过 `LoadLibrary` 动态加载系统驱动自带的 `nvcuda.dll` / `OpenCL.dll` 现场 JIT 编译并缓存。
+- **macOS 端（`twitch_gpu_metal_kernels.h` + `twitch_gpu_metal.mm`）**：以字符串内嵌 **Metal Shading Language（MSL）** 核函数，启动后通过 AE 传入的 `id<MTLDevice>` 调用 `newLibraryWithSource:` 现场编译并缓存 `MTLComputePipelineState`，同时按设备 `maxThreadgroupMemoryLength`（通常 32 KB）动态判定分块共享内存路径。
 
 ### 2. 如何解决老版 Twitch“动不动显存不足 / 内存不足”的痛点？
 1. **乒乓复用输出缓冲（临时显存砍半）**：多 Pass 之间将 AE 已经分配好的 `output_world` 当作交替工作区，与临时缓冲 `bufA` / `bufB` 乒乓切换，整条管线临时显存严格控制在 **0~2 块**（绝不再堆叠 3~4 块全屏 F32 帧缓冲）。

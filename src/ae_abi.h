@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstddef>
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__clang__) || defined(__GNUC__)
 #pragma pack(push, 8)
 #endif
 
@@ -631,6 +631,24 @@ struct PF_GPUDeviceSetdownExtra {
     PF_GPUDeviceSetdownInput* input; // +0x00
 };
 
+#ifdef __APPLE__
+// macOS 官方 AE SDK (AE_EffectGPUSuites.h) PF_GPUDeviceInfo 布局（经 bindings_macos.rs 逐字段核实）
+struct PF_GPUDeviceInfo {
+    PF_GPU_Framework device_framework;            // +0x00 (PF_GPU_Framework_METAL == 2)
+    PF_Boolean       compatibleB;                 // +0x04
+    uint8_t          _pad[3];                     // +0x05
+    void*            platformPV;                  // +0x08
+    void*            devicePV;                    // +0x10 (id<MTLDevice>)
+    void*            contextPV;                   // +0x18
+    void*            command_queuePV;             // +0x20 (id<MTLCommandQueue>)
+    void*            offscreen_opengl_contextPV;  // +0x28
+    void*            offscreen_opengl_devicePV;   // +0x30
+};
+static_assert(sizeof(PF_GPUDeviceInfo) == 0x38, "macOS PF_GPUDeviceInfo size mismatch");
+static_assert(offsetof(PF_GPUDeviceInfo, devicePV) == 0x10, "macOS GPUDeviceInfo::devicePV");
+static_assert(offsetof(PF_GPUDeviceInfo, contextPV) == 0x18, "macOS GPUDeviceInfo::contextPV");
+static_assert(offsetof(PF_GPUDeviceInfo, command_queuePV) == 0x20, "macOS GPUDeviceInfo::command_queuePV");
+#else
 struct PF_GPUDeviceInfo {
     PF_GPU_Framework what_gpu;            // +0x00
     PF_Boolean       out_flags;           // +0x04 (是否需 AcquireExclusiveDeviceAccess)
@@ -645,6 +663,7 @@ struct PF_GPUDeviceInfo {
 static_assert(offsetof(PF_GPUDeviceInfo, contextPV) == 0x08, "GPUDeviceInfo::contextPV");
 static_assert(offsetof(PF_GPUDeviceInfo, command_queuePV) == 0x10, "GPUDeviceInfo::command_queuePV");
 static_assert(offsetof(PF_GPUDeviceInfo, devicePV) == 0x20, "GPUDeviceInfo::devicePV");
+#endif
 
 static constexpr const char* kPFGPUDeviceSuite         = "PF GPU Device Suite";
 static constexpr int32_t     kPFGPUDeviceSuiteVersion1 = 1;
@@ -702,6 +721,6 @@ inline constexpr A_u_long MakePFVersion(uint32_t major, uint32_t minor, uint32_t
     return ((major & 0x7u) << 19) | ((minor & 0xFu) << 15) | ((bug & 0xFu) << 11) | ((stage & 0x3u) << 9) | (build & 0x1FFu);
 }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(__clang__) || defined(__GNUC__)
 #pragma pack(pop)
 #endif

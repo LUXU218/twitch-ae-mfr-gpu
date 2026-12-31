@@ -1,0 +1,182 @@
+name: Build Dual-Platform (Windows + macOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Windows x64 (MFR + CUDA/OpenCL)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Twitch.aex
+        shell: cmd
+        run: build.bat
+
+      - name: Verify build output and SHA-256
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "dist\Twitch.aex")) {
+            throw "dist\Twitch.aex not found"
+          }
+          $item = Get-Item "dist\Twitch.aex"
+          $hash = (Get-FileHash "dist\Twitch.aex" -Algorithm SHA256).Hash
+          Write-Host "Built: $($item.FullName) ($($item.Length) bytes) SHA256=$hash"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Twitch-Windows-x64
+          path: dist/Twitch.aex
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS Universal arm64+x86_64 (MFR + Metal)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile-check embedded Metal shaders (MSL)
+        run: |
+          python3 - <<'PY'
+          import re
+          src = open("src/twitch_gpu_metal_kernels.h", "r", encoding="utf-8").read()
+          chunks = re.findall(r'R"MSL\((.*?)\)MSL"', src, re.S)
+          assert len(chunks) == 3, f"Unexpected MSL chunks: {len(chunks)}"
+          with open("/tmp/twitch_kernels.metal", "w", encoding="utf-8") as f:
+              f.write("\n".join(chunks))
+          print("Extracted /tmp/twitch_kernels.metal")
+          PY
+          if xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+            xcrun -sdk macosx metal -std=macos-metal2.1 -Wall -Wextra -c /tmp/twitch_kernels.metal -o /tmp/twitch_kernels.air
+            echo "[PASS] Metal shader compiled cleanly via Apple xcrun metal"
+          else
+            echo "[WARN] Apple metal compiler not preinstalled on this runner; skipping offline MSL compile check"
+          fi
+
+      - name: Build Universal Twitch.plugin
+        run: |
+          chmod +x build_mac.sh
+          ./build_mac.sh --arch universal
+
+      - name: Verify bundle structure, architectures, symbol and signature
+        run: |
+          set -euo pipefail
+          BUNDLE="dist/Twitch.plugin"
+          BIN="$BUNDLE/Contents/MacOS/Twitch"
+          RSRC="$BUNDLE/Contents/Resources/Twitch.rsrc"
+          test -f "$BIN"
+          test -f "$RSRC"
+          test -f "$BUNDLE/Contents/Info.plist"
+          test "$(wc -c < "$BUNDLE/Contents/PkgInfo" | tr -d ' ')" = "8"
+          plutil -lint "$BUNDLE/Contents/Info.plist"
+          lipo -info "$BIN" | tee /dev/stderr | grep -q "arm64"
+          lipo -info "$BIN" | grep -q "x86_64"
+          nm -arch arm64  -gU "$BIN" | grep -q "_EntryPointFunc"
+          nm -arch x86_64 -gU "$BIN" | grep -q "_EntryPointFunc"
+          codesign --verify --deep --strict --verbose=2 "$BUNDLE"
+          echo "[PASS] Universal Twitch.plugin verified"
+
+      - name: Run native ARM64 NEON CPU pipeline smoke test
+        run: |
+          cat > /tmp/test_mac_cpu.cpp <<'CPP'
+          #include "twitch_cpu.h"
+          #include <cmath>
+          #include <cstdio>
+          #include <vector>
+          int main() {
+              const int32_t W = 64, H = 64;
+              std::vector<PF_PixelFloat> src(W * H), dst(W * H);
+              for (int i = 0; i < W * H; ++i) {
+                  src[i] = PF_PixelFloat{1.0f, (i % W) / 63.0f, (i / W) / 63.0f, 0.5f};
+              }
+              PF_EffectWorld in_w{}, out_w{};
+              in_w.data = reinterpret_cast<PF_Pixel8*>(src.data());
+              in_w.width = W; in_w.height = H; in_w.rowbytes = W * 16;
+              out_w = in_w; out_w.data = reinterpret_cast<PF_Pixel8*>(dst.data());
+              TwitchParams tp = MakeDefaultTwitchParams();
+              tp.amount = 100.0; tp.speed = 6.0;
+              tp.enable_blur = tp.enable_color = tp.enable_light = tp.enable_scale = tp.enable_slide = true;
+              tp.slide_rgb_split = 65.0; tp.slide_motion_blur = 80.0; tp.scale_motion_blur = 60.0;
+              for (int mode = 0; mode < 3; ++mode) {
+                  tp.blur_use_lens = (mode >= 1);
+                  tp.blur_amount = (mode == 1) ? 8.0 : 35.0;
+                  twitch::TwitchFrameState st{};
+                  for (int f = 0; f < 60; ++f) {
+                      st = twitch::ComputeTwitchState(tp, static_cast<double>(f), 30.0, W, H, 1.0, 1.0);
+                      if (st.has_slide_mb && st.has_scale_mb && st.has_blur) break;
+                  }
+                  if (!st.has_slide_mb || !st.has_scale_mb || !st.has_blur) return 1;
+                  if (twitch::RenderTwitchCPU(&in_w, &out_w, 32, st) != PF_Err_NONE) return 2;
+                  for (const auto& p : dst) {
+                      if (!std::isfinite(p.red) || !std::isfinite(p.green) || !std::isfinite(p.blue) || !std::isfinite(p.alpha)) return 3;
+                  }
+              }
+              std::printf("[PASS] macOS ARM64 NEON CPU full pipeline smoke test OK\n");
+              return 0;
+          }
+          CPP
+          clang++ -arch arm64 -std=c++17 -O2 -Isrc /tmp/test_mac_cpu.cpp -o /tmp/test_mac_cpu
+          /tmp/test_mac_cpu
+
+      - name: Package Twitch-macOS-Universal.zip
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/Twitch.plugin dist/Twitch-macOS-Universal.zip
+          shasum -a 256 dist/Twitch-macOS-Universal.zip
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Twitch-macOS-Universal
+          path: dist/Twitch-macOS-Universal.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum Twitch.aex Twitch-macOS-Universal.zip | tee SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "${{ github.repository }}" --clobber \
+              release-assets/Twitch.aex \
+              release-assets/Twitch-macOS-Universal.zip \
+              release-assets/SHA256SUMS.txt
+          else
+            gh release create "$TAG" --repo "${{ github.repository }}" \
+              --title "Twitch AE MFR + GPU $TAG" \
+              --generate-notes \
+              release-assets/Twitch.aex \
+              release-assets/Twitch-macOS-Universal.zip \
+              release-assets/SHA256SUMS.txt
+          fi

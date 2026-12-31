@@ -2,8 +2,12 @@
 build/
 dist/
 src/twitch_pipl.bin
+src/Twitch.rsrc
 *.aex
+*.plugin/
+*.rsrc
 *.obj
+*.o
 *.res
 *.pdb
 *.lib
